@@ -1,0 +1,41 @@
+const express = require("express");
+const { requireAuth, allowRoles } = require("../middleware/auth");
+const userCtrl = require("../controllers/userController");
+
+const router = express.Router();
+
+router.use(requireAuth, allowRoles("USER", "ADMIN"));
+
+router.get("/dashboard", userCtrl.getUserDashboard);
+router.patch("/profile", userCtrl.updateProfileDetails);
+
+// Wallet
+router.post("/wallet/order", userCtrl.createWalletOrder);
+router.post("/wallet/verify", userCtrl.verifyWalletPayment);
+
+// Expert Connect
+router.get("/experts", userCtrl.getExperts);
+router.get("/experts/:expertId/slots", userCtrl.getExpertAvailableSlots);
+router.post("/experts/book", userCtrl.bookExpertSession);
+
+// Peer Connect
+router.post("/peer/chat", userCtrl.startPeerChat);
+router.post("/peer/unlock", userCtrl.unlockPeerChat);
+router.post("/sessions/peer", userCtrl.startPeerChat);
+router.post("/sessions/peer/unlock", userCtrl.unlockPeerChat);
+router.get("/sessions/:sessionId/messages", userCtrl.getPeerMessages);
+
+// BlackBox
+router.get("/blackbox/experts", userCtrl.getBlackboxExperts);
+router.post("/blackbox/book", userCtrl.bookBlackboxSlot);
+
+// Sound Therapy
+router.post("/sounds/:id/unlock", userCtrl.unlockSound);
+router.post("/sounds/:id/play", userCtrl.recordSoundPlay);
+
+// Self-Help
+router.post("/quests/complete", userCtrl.completeQuest);
+router.get("/journal", userCtrl.getJournalEntries);
+router.post("/journal", userCtrl.createJournalEntry);
+
+module.exports = router;
