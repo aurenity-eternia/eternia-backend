@@ -15,6 +15,7 @@ const blackboxRoutes = require("./routes/blackboxRoutes");
 const soundRoutes = require("./routes/soundRoutes");
 const { initSocket } = require("./socket");
 const saaraRoutes = require("./routes/saaraRoutes");
+const rtcRoutes = require("./routes/rtcRoutes");
 
 const app = express();
 const server = http.createServer(app);
@@ -137,6 +138,9 @@ app.use("/peer", peerRoutes);
 
 app.use("/api/blackbox", blackboxRoutes);
 app.use("/blackbox", blackboxRoutes);
+
+app.use("/api/rtc", rtcRoutes);
+app.use("/rtc", rtcRoutes);
 
 app.use("/api/user/saara", saaraRoutes);
 
