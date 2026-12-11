@@ -3,7 +3,7 @@ const { requireAuth, allowRoles } = require("../middleware/auth");
 const staffCtrl = require("../controllers/staffController");
 
 const router = express.Router();
-router.use(requireAuth, allowRoles("PEER_TO_PEER", "ADMIN"));
+router.use(requireAuth, allowRoles("PEER_TO_PEER", "PEER", "ADMIN"));
 
 router.get("/dashboard", staffCtrl.getPeerDashboard);
 router.get("/messages/:sessionId", staffCtrl.getSessionMessages);

@@ -105,7 +105,18 @@ app.use("/api/auth", authLimiter, authRoutes);
 app.use("/auth", authLimiter, authRoutes);
 
 // Sensitive wallet & booking endpoints
-app.use(["/api/user/wallet", "/user/wallet", "/api/user/appointments", "/api/user/blackbox/book"], sensitiveActionLimiter);
+app.use(
+  [
+    "/api/user/wallet",
+    "/user/wallet",
+    "/api/user/appointments",
+    "/api/user/blackbox/book",
+    "/api/user/blackbox/voice",
+    "/user/blackbox/book",
+    "/user/blackbox/voice",
+  ],
+  sensitiveActionLimiter
+);
 
 // Admin & User routes
 app.use("/api/admin", adminRoutes);

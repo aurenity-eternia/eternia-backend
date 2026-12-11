@@ -16,7 +16,7 @@ router.post("/wallet/verify", userCtrl.verifyWalletPayment);
 // Expert Connect
 router.get("/experts", userCtrl.getExperts);
 router.get("/experts/:expertId/slots", userCtrl.getExpertAvailableSlots);
-router.post("/experts/book", userCtrl.bookExpertSession);
+router.post("/experts/book", userCtrl.bookExpert);
 
 // Peer Connect
 router.post("/peer/chat", userCtrl.startPeerChat);
@@ -28,6 +28,7 @@ router.get("/sessions/:sessionId/messages", userCtrl.getPeerMessages);
 // BlackBox
 router.get("/blackbox/experts", userCtrl.getBlackboxExperts);
 router.post("/blackbox/book", userCtrl.bookBlackboxSlot);
+router.post("/blackbox/voice", userCtrl.startBlackboxVoice);
 
 // Sound Therapy
 router.post("/sounds/:id/unlock", userCtrl.unlockSound);
