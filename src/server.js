@@ -30,11 +30,23 @@ app.use(
   })
 );
 
-// 2. Restricted CORS
-const allowedOrigins = (process.env.CLIENT_URL || "https://www.aurenity.in")
-  .split(",")
-  .map((o) => o.trim());
 
+// 2. Restricted CORS
+const envOrigins = (process.env.CLIENT_URL || "")
+  .split(",")
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+const allowedOrigins = Array.from(
+  new Set([
+    ...envOrigins,
+    "https://www.aurenity.in",
+    "http://localhost:5500",
+    "http://127.0.0.1:5500",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+  ])
+);
 app.use(
   cors({
     origin: (origin, callback) => {

@@ -10,26 +10,40 @@ function initSocket(httpServer) {
   });
 
   io.on("connection", (socket) => {
-    socket.on("join-room", ({ roomId, userId, username, anonymous }) => {
-      socket.join(roomId);
-      socket.to(roomId).emit("peer-joined", {
-        socketId: socket.id,
-        userId,
-        displayName: anonymous ? "Anonymous Student" : username,
-      });
+    socket.on("join-room", async ({ roomId, userId, username, anonymous, role }) => {
+      if (!roomId) return;
+      const room = String(roomId);
+      await socket.join(room);
+
+      const socketsInRoom = await io.in(room).fetchSockets();
+      console.log(`[Socket] ${username || socket.id} (${role || "peer"}) joined room ${room} (${socketsInRoom.length} in room)`);
+
+      if (socketsInRoom.length >= 2) {
+        // Tell the existing peer(s) in the room to create and send the WebRTC offer
+        socket.to(room).emit("peer-joined", {
+          socketId: socket.id,
+          userId,
+          displayName: anonymous ? "Anonymous Student" : username,
+        });
+      }
     });
 
     // WebRTC Signaling (Expert Video & BlackBox Voice)
     socket.on("webrtc-offer", ({ roomId, offer }) => {
-      socket.to(roomId).emit("webrtc-offer", { offer, from: socket.id });
+      const room = String(roomId);
+      console.log(`[WebRTC] Relaying offer in room ${room}`);
+      socket.to(room).emit("webrtc-offer", { offer, from: socket.id });
     });
 
     socket.on("webrtc-answer", ({ roomId, answer }) => {
-      socket.to(roomId).emit("webrtc-answer", { answer, from: socket.id });
+      const room = String(roomId);
+      console.log(`[WebRTC] Relaying answer in room ${room}`);
+      socket.to(room).emit("webrtc-answer", { answer, from: socket.id });
     });
 
     socket.on("webrtc-ice-candidate", ({ roomId, candidate }) => {
-      socket.to(roomId).emit("webrtc-ice-candidate", { candidate, from: socket.id });
+      const room = String(roomId);
+      socket.to(room).emit("webrtc-ice-candidate", { candidate, from: socket.id });
     });
 
     // Peer Connect Real-Time Chat (First 5 messages FREE, then 5 Eternian for 30 mins)
@@ -44,7 +58,6 @@ function initSocket(httpServer) {
 
       if (!session) return;
 
-      // Enforce free limit & 30-min paid window for the student
       if (session.student_id === senderId) {
         const now = new Date();
         const isPaidActive =
@@ -90,7 +103,7 @@ function initSocket(httpServer) {
         });
       }
 
-      io.to(sessionId).emit("receive-chat", {
+      io.to(String(sessionId)).emit("receive-chat", {
         id: saved?.id || Date.now(),
         session_id: sessionId,
         sender_id: senderId,
@@ -105,8 +118,9 @@ function initSocket(httpServer) {
     });
 
     socket.on("leave-room", ({ roomId }) => {
-      socket.leave(roomId);
-      socket.to(roomId).emit("peer-left", { socketId: socket.id });
+      const room = String(roomId);
+      socket.leave(room);
+      socket.to(room).emit("peer-left", { socketId: socket.id });
     });
   });
 
