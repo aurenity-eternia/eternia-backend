@@ -1,7 +1,7 @@
 const express = require("express");
-const crypto = require("crypto");
 const { requireAuth, allowRoles } = require("../middleware/auth");
 const { supabaseAdmin } = require("../config/supabase");
+const { authenticateSaaraProfile } = require("../services/saaraAuth");
 
 const router = express.Router();
 router.use(requireAuth, allowRoles("USER", "ADMIN"));
@@ -10,74 +10,14 @@ const SAARA_API_BASE = (
   process.env.SAARA_API_BASE_URL || "http://127.0.0.1:8000/api/v1"
 ).replace(/\/+$/, "");
 
-const SAARA_BRIDGE_SECRET =
-  process.env.SAARA_BRIDGE_SECRET || "eternia-local-saara-bridge-secret-32chars";
-
-// Cache tokens in memory (45 mins) and deduplicate concurrent login calls
+// Cache Saara tokens until shortly before their reported expiry.
 const tokenCache = new Map();
 const inFlightAuth = new Map();
 
 async function authenticateWithSaara(profile) {
-  const cleanId = String(profile.id).replace(/-/g, "");
-  const email = `saara_${cleanId}@eternia.internal`;
-  const displayName = profile.username || profile.public_id || "Eternia User";
-  const password = crypto
-    .createHmac("sha256", SAARA_BRIDGE_SECRET)
-    .update(String(profile.id))
-    .digest("hex");
-
-  let authRes = await fetch(`${SAARA_API_BASE}/auth/login`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, password }),
-  });
-
-  if (authRes.status === 401 || authRes.status === 404) {
-    authRes = await fetch(`${SAARA_API_BASE}/auth/register`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email, display_name: displayName, password }),
-    });
-
-    if (authRes.status === 409) {
-      // Find existing user row so we can clean up foreign keys or inspect error
-      const { data: existingUser, error: findErr } = await supabaseAdmin
-        .from("users")
-        .select("id")
-        .eq("email", email)
-        .maybeSingle();
-
-      if (findErr) {
-        console.error("Supabase users lookup error:", findErr);
-      }
-
-      if (existingUser?.id) {
-        await supabaseAdmin.from("conversations").delete().eq("user_id", existingUser.id);
-        await supabaseAdmin.from("daily_voice_usage").delete().eq("user_id", existingUser.id);
-        await supabaseAdmin.from("memory_consent_audit").delete().eq("user_id", existingUser.id);
-        const { error: delErr } = await supabaseAdmin
-          .from("users")
-          .delete()
-          .eq("id", existingUser.id);
-        if (delErr) {
-          console.error("Supabase users delete error:", delErr);
-        }
-      }
-
-      authRes = await fetch(`${SAARA_API_BASE}/auth/register`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, display_name: displayName, password }),
-      });
-    }
-  }
-
-  if (!authRes.ok) {
-    const detail = await authRes.text();
-    throw new Error(`Saara Python auth failed (${authRes.status}): ${detail}`);
-  }
-
-  const { access_token } = await authRes.json();
+  const { email, displayName, authData } =
+    await authenticateSaaraProfile(profile);
+  const { access_token, expires_in } = authData;
 
   await supabaseAdmin
     .from("users")
@@ -95,7 +35,9 @@ async function authenticateWithSaara(profile) {
 
   tokenCache.set(String(profile.id), {
     headers,
-    expiresAt: Date.now() + 45 * 60 * 1000,
+    expiresAt:
+      Date.now() +
+      Math.max(60_000, (Number(expires_in) || 30 * 60) * 1000 - 60_000),
   });
 
   return headers;
@@ -133,15 +75,19 @@ router.post("/conversation", async (req, res) => {
   try {
     const headers = await getSaaraHeaders(req.profile || req.user);
     const listRes = await fetch(`${SAARA_API_BASE}/conversations`, { headers });
+    const listText = await listRes.text();
+    if (!listRes.ok) {
+      return res.status(listRes.status).json({
+        message: `Saara Python (${listRes.status}): ${listText}`,
+      });
+    }
 
-    if (listRes.ok) {
-      const listData = await listRes.json();
-      const items = Array.isArray(listData)
-        ? listData
-        : listData.conversations || [];
-      if (items.length > 0) {
-        return res.json(items[0]);
-      }
+    const listData = listText ? JSON.parse(listText) : {};
+    const items = Array.isArray(listData)
+      ? listData
+      : listData.conversations || [];
+    if (items.length > 0) {
+      return res.json(items[0]);
     }
 
     const createRes = await fetch(`${SAARA_API_BASE}/conversations`, {
@@ -162,6 +108,46 @@ router.post("/conversation", async (req, res) => {
   } catch (err) {
     console.error("POST /conversation proxy error:", err.message);
     res.status(502).json({ message: err.message });
+  }
+});
+
+// GET /api/user/saara/history
+router.get("/history", async (req, res) => {
+  try {
+    const headers = await getSaaraHeaders(req.profile || req.user);
+    const listRes = await fetch(`${SAARA_API_BASE}/conversations`, { headers });
+    const listText = await listRes.text();
+    if (!listRes.ok) {
+      return res.status(listRes.status).json({
+        message: `Saara Python (${listRes.status}): ${listText}`,
+      });
+    }
+
+    const listData = listText ? JSON.parse(listText) : {};
+    const conversations = Array.isArray(listData)
+      ? listData
+      : listData.conversations || [];
+    const conversationId = conversations[0]?.id;
+    if (!conversationId) {
+      return res.json({ messages: [] });
+    }
+
+    const historyRes = await fetch(
+      `${SAARA_API_BASE}/conversations/${encodeURIComponent(conversationId)}/messages?limit=100`,
+      { headers },
+    );
+    const historyText = await historyRes.text();
+    if (!historyRes.ok) {
+      return res.status(historyRes.status).json({
+        message: `Saara Python (${historyRes.status}): ${historyText}`,
+      });
+    }
+
+    const history = historyText ? JSON.parse(historyText) : {};
+    return res.json({ messages: history.messages || [] });
+  } catch (err) {
+    console.error("GET /history proxy error:", err.message);
+    return res.status(502).json({ message: err.message || "Failed to load Saara history." });
   }
 });
 
@@ -192,14 +178,16 @@ router.get("/daily-usage", async (req, res) => {
 router.get("/memory-consent", async (req, res) => {
   try {
     const headers = await getSaaraHeaders(req.profile || req.user);
-    const consentRes = await fetch(`${SAARA_API_BASE}/memories/consent`, {
+    const consentRes = await fetch(`${SAARA_API_BASE}/memory/consent`, {
       headers,
     });
 
     const text = await consentRes.text();
     if (!consentRes.ok) {
-      console.error("GET /memories/consent failed:", consentRes.status, text);
-      return res.json({ decided: false, granted: false });
+      console.error("GET /memory/consent failed:", consentRes.status, text);
+      return res.status(consentRes.status).json({
+        message: `Saara Python (${consentRes.status}): ${text}`,
+      });
     }
 
     res.json(JSON.parse(text));
@@ -213,15 +201,15 @@ router.get("/memory-consent", async (req, res) => {
 router.post("/memory-consent", async (req, res) => {
   try {
     const headers = await getSaaraHeaders(req.profile || req.user);
-    const saveRes = await fetch(`${SAARA_API_BASE}/memories/consent`, {
-      method: "POST",
+    const saveRes = await fetch(`${SAARA_API_BASE}/memory/consent`, {
+      method: "PUT",
       headers,
       body: JSON.stringify({ granted: Boolean(req.body?.granted) }),
     });
 
     const text = await saveRes.text();
     if (!saveRes.ok) {
-      console.error("POST /memories/consent failed:", saveRes.status, text);
+      console.error("PUT /memory/consent failed:", saveRes.status, text);
       return res.status(saveRes.status).json({
         message: `Saara Python (${saveRes.status}): ${text}`,
       });
