@@ -7,7 +7,7 @@ const router = express.Router();
 router.use(requireAuth, allowRoles("USER", "ADMIN"));
 
 const SAARA_API_BASE = (
-  process.env.SAARA_API_BASE_URL || "http://127.0.0.1:8000/api/v1"
+  process.env.SAARA_API_BASE_URL || "https://mizu-z65c.onrender.com/api/v1"
 ).replace(/\/+$/, "");
 
 // Cache Saara tokens until shortly before their reported expiry.

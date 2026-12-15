@@ -23,7 +23,7 @@ function deriveSaaraIdentity(profile) {
 
 async function postJson(path, body) {
   const saaraApiBase = (
-    process.env.SAARA_API_BASE_URL || "http://127.0.0.1:8000/api/v1"
+    process.env.SAARA_API_BASE_URL || "https://mizu-z65c.onrender.com/api/v1"
   ).replace(/\/+$/, "");
 
   return fetch(`${saaraApiBase}${path}`, {
