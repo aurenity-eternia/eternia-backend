@@ -10,6 +10,7 @@ router.patch("/profile", staffCtrl.updateMentorProfile);
 router.post("/availability", staffCtrl.addMentorAvailabilitySlot);
 router.delete("/availability/:slotId", staffCtrl.deleteMentorAvailabilitySlot);
 router.patch("/sessions/:sessionId/respond", staffCtrl.respondToMentorBooking);
+router.patch("/sessions/:sessionId/accept", staffCtrl.acceptBlackboxRequest);
 router.patch("/sessions/:sessionId/complete", staffCtrl.completeSession);
 
 module.exports = router;

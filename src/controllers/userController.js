@@ -467,7 +467,7 @@ async function unlockPeerChat(req, res) {
   }
 }
 
-// 5. BlackBox Instant Voice Call: 10 Eternian Money for up to 30 mins
+// 5. BlackBox Instant Voice Call: request an expert for up to 30 mins
 async function startBlackboxVoice(req, res) {
   try {
     const cost = PRICING.BLACKBOX_VOICE.price_eternian;
@@ -477,31 +477,28 @@ async function startBlackboxVoice(req, res) {
       `BlackBox Audio Call (${PRICING.SESSION_MINUTES} min)`
     );
 
-    const { data: mentor } = await supabaseAdmin
-      .from("profiles")
-      .select("id")
-      .eq("role", "BLACKBOX_MENTOR")
-      .eq("is_active", true)
-      .limit(1)
-      .maybeSingle();
-
     const { data: session, error } = await supabaseAdmin
       .from("sessions")
       .insert({
         session_type: "BLACKBOX",
         student_id: req.profile.id,
-        provider_id: mentor?.id || null,
-        status: "ACTIVE",
+        provider_id: null,
+        status: "PENDING",
         max_duration_minutes: PRICING.SESSION_MINUTES,
         amount_paid: cost,
+        cost_credits: cost,
         is_paid_unlocked: true,
-        notes: "Audio-only support room (30 min limit)",
+        notes: "Audio-only support request (30 min limit)",
       })
       .select("*")
       .single();
 
     if (error) throw new Error(error.message);
-    res.status(201).json({ session, remainingBalance });
+    res.status(201).json({
+      session,
+      remainingBalance,
+      message: "Request sent to BlackBox experts. You can join once an expert accepts.",
+    });
   } catch (err) {
     res.status(400).json({ message: err.message });
   }

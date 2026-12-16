@@ -449,11 +449,46 @@ async function getBlackboxDashboard(req, res, next) {
 
     res.json({
       profile,
-      sessions: enrichedSessions,
+      sessions: enrichedSessions.filter(
+        (session) =>
+          session.provider_id === expertId ||
+          (!session.provider_id && session.status === "PENDING" && !session.slot_id)
+      ),
       slots: slots || [],
     });
   } catch (err) {
     next(err);
+  }
+}
+
+async function acceptBlackboxRequest(req, res) {
+  try {
+    if (String(req.profile.role || "").trim().toUpperCase() !== "BLACKBOX_MENTOR") {
+      return res.status(403).json({ message: "Only BlackBox mentors can accept call requests." });
+    }
+
+    const { sessionId } = req.params;
+    const { data: session, error } = await supabaseAdmin
+      .from("sessions")
+      .update({ provider_id: req.profile.id, status: "ACTIVE" })
+      .eq("id", sessionId)
+      .eq("session_type", "BLACKBOX")
+      .eq("status", "PENDING")
+      .is("provider_id", null)
+      .is("slot_id", null)
+      .select("*, student:student_id(id, username)")
+      .maybeSingle();
+
+    if (error) throw new Error(error.message);
+    if (!session) {
+      return res.status(409).json({
+        message: "This request has already been accepted or is no longer available.",
+      });
+    }
+
+    return res.json({ session, message: "Request accepted. Joining the audio call..." });
+  } catch (err) {
+    return res.status(400).json({ message: err.message });
   }
 }
 
@@ -486,6 +521,7 @@ module.exports = {
   getSessionMessages,
   flagSessionForSafety,
   getBlackboxDashboard,
+  acceptBlackboxRequest,
   completeSession,
   getSpocDashboard,
 };

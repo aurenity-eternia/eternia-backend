@@ -1,7 +1,7 @@
 const { supabaseAdmin } = require("../config/supabase");
 const { syncSaaraUserAndGetToken } = require("../services/saaraSync");
 
-const SAARA_API_BASE = (process.env.SAARA_API_BASE_URL || "http://127.0.0.1:8000/api/v1").replace(/\/+$/, "");
+const SAARA_API_BASE = (process.env.SAARA_API_BASE_URL || "https://mizu-z65c.onrender.com/api/v1").replace(/\/+$/, "");
 
 // POST /api/user/saara/ticket (Protected by requireAuth)
 async function issueSaaraVoiceTicket(req, res) {
