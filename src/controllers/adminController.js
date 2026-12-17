@@ -325,6 +325,95 @@ async function generateReferralCode(req, res, next) {
     next(err);
   }
 }
+
+async function getBlackboxSettings(req, res, next) {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("blackbox_settings")
+      .select("price_inr, updated_at")
+      .eq("id", 1)
+      .single();
+    if (error) throw new Error(error.message);
+    res.json({ settings: data });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function updateBlackboxSettings(req, res) {
+  try {
+    const priceInr = Number(req.body?.price_inr);
+    if (!Number.isFinite(priceInr) || priceInr < 0 || priceInr > 1000000) {
+      return res.status(400).json({ message: "Enter a valid BlackBox price in INR." });
+    }
+
+    const { data, error } = await supabaseAdmin
+      .from("blackbox_settings")
+      .upsert({
+        id: 1,
+        price_inr: Math.round(priceInr * 100) / 100,
+        updated_at: new Date().toISOString(),
+        updated_by: req.profile.id,
+      })
+      .select("price_inr, updated_at")
+      .single();
+    if (error) throw new Error(error.message);
+
+    await logAudit("BLACKBOX_PRICE_UPDATED", req.profile.username, "blackbox_settings", "ECONOMY", {
+      price_inr: data.price_inr,
+    });
+    res.json({ settings: data, message: "BlackBox price updated." });
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
+}
+
+async function getBlackboxReferralCodes(req, res, next) {
+  try {
+    const { data, error } = await supabaseAdmin
+      .from("blackbox_referral_codes")
+      .select("*")
+      .order("created_at", { ascending: false })
+      .limit(50);
+    if (error) throw new Error(error.message);
+    res.json({ codes: data || [] });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function generateBlackboxReferralCode(req, res) {
+  try {
+    const discountPercent = Number(req.body?.discount_percent);
+    if (!Number.isFinite(discountPercent) || discountPercent <= 0 || discountPercent > 100) {
+      return res.status(400).json({ message: "Enter a referral discount greater than 0% and no more than 100%." });
+    }
+
+    const code = generateCode("BB", 4);
+    const { data, error } = await supabaseAdmin
+      .from("blackbox_referral_codes")
+      .insert({
+        code,
+        discount_percent: Math.round(discountPercent * 100) / 100,
+        created_by: req.profile.id,
+      })
+      .select("*")
+      .single();
+    if (error) throw new Error(error.message);
+
+    await logAudit("BLACKBOX_REFERRAL_CREATED", req.profile.username, "blackbox_referral_codes", "ECONOMY", {
+      code,
+      discount_percent: data.discount_percent,
+    });
+    res.status(201).json({
+      code: data,
+      message: `BlackBox code ${code} created (${data.discount_percent}% off).`,
+    });
+  } catch (err) {
+    res.status(400).json({ message: err.message });
+  }
+}
+
 // 5. SESSIONS
 async function getSessions(req, res, next) {
   try {
@@ -1267,6 +1356,10 @@ module.exports = {
   grantCredits,
   getReferralCodes,
   generateReferralCode,
+  getBlackboxSettings,
+  updateBlackboxSettings,
+  getBlackboxReferralCodes,
+  generateBlackboxReferralCode,
   getSessions,
   createSession,
   getInstitutions,

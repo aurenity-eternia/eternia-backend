@@ -467,40 +467,352 @@ async function unlockPeerChat(req, res) {
   }
 }
 
-// 5. BlackBox Instant Voice Call: request an expert for up to 30 mins
-async function startBlackboxVoice(req, res) {
+function getBlackboxQuote(priceInr, discountPercent = 0) {
+  const pricePaise = Math.max(0, Math.round(Number(priceInr) * 100));
+  const discountPaise = Math.round((pricePaise * discountPercent) / 100);
+  const amountPaise = Math.max(0, pricePaise - discountPaise);
+
+  return {
+    priceInr: pricePaise / 100,
+    discountPercent,
+    discountInr: discountPaise / 100,
+    payableInr: amountPaise / 100,
+    amountPaise,
+  };
+}
+
+async function getBlackboxPrice() {
+  const { data, error } = await supabaseAdmin
+    .from("blackbox_settings")
+    .select("price_inr")
+    .eq("id", 1)
+    .single();
+
+  if (error) throw new Error(error.message);
+  return Number(data.price_inr);
+}
+
+async function findBlackboxReferralCode(rawCode) {
+  const code = String(rawCode || "").trim().toUpperCase();
+  if (!code) return null;
+
+  const { data, error } = await supabaseAdmin
+    .from("blackbox_referral_codes")
+    .select("id, code, discount_percent")
+    .eq("code", code)
+    .eq("is_used", false)
+    .is("reserved_order_id", null)
+    .maybeSingle();
+
+  if (error) throw new Error(error.message);
+  if (!data) throw new Error("This BlackBox referral code is invalid or has already been used.");
+  return data;
+}
+
+async function getBlackboxQuoteForUser(req, res) {
   try {
-    const cost = PRICING.BLACKBOX_VOICE.price_eternian;
-    const remainingBalance = await deductWallet(
-      req.profile.id,
-      cost,
-      `BlackBox Audio Call (${PRICING.SESSION_MINUTES} min)`
-    );
-
-    const { data: session, error } = await supabaseAdmin
-      .from("sessions")
-      .insert({
-        session_type: "BLACKBOX",
-        student_id: req.profile.id,
-        provider_id: null,
-        status: "PENDING",
-        max_duration_minutes: PRICING.SESSION_MINUTES,
-        amount_paid: cost,
-        cost_credits: cost,
-        is_paid_unlocked: true,
-        notes: "Audio-only support request (30 min limit)",
-      })
-      .select("*")
-      .single();
-
-    if (error) throw new Error(error.message);
-    res.status(201).json({
-      session,
-      remainingBalance,
-      message: "Request sent to BlackBox experts. You can join once an expert accepts.",
+    const priceInr = await getBlackboxPrice();
+    const referral = await findBlackboxReferralCode(req.body?.code);
+    res.json({
+      quote: getBlackboxQuote(priceInr, Number(referral?.discount_percent || 0)),
+      code: referral?.code || null,
     });
   } catch (err) {
     res.status(400).json({ message: err.message });
+  }
+}
+
+async function findBlackboxPaymentSession(order) {
+  if (order.session_id) {
+    const { data, error } = await supabaseAdmin
+      .from("sessions")
+      .select("*")
+      .eq("id", order.session_id)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (data) return data;
+  }
+
+  const { data, error } = await supabaseAdmin
+    .from("sessions")
+    .select("*")
+    .eq("notes", `Razorpay BlackBox order ${order.merchant_order_id}`)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  return data || null;
+}
+
+async function completeBlackboxPayment(order, userId, paymentId = null) {
+  if (order.status === "COMPLETED") {
+    return { session: await findBlackboxPaymentSession(order), state: "COMPLETED" };
+  }
+
+  let currentOrder = order;
+  let claimed = false;
+  if (order.status === "CREATED") {
+    const { data, error } = await supabaseAdmin
+      .from("blackbox_payment_orders")
+      .update({ status: "PROCESSING", updated_at: new Date().toISOString() })
+      .eq("id", order.id)
+      .eq("status", "CREATED")
+      .select("*")
+      .maybeSingle();
+
+    if (error) throw new Error(error.message);
+    if (data) {
+      currentOrder = data;
+      claimed = true;
+    } else {
+      const { data: freshOrder, error: freshError } = await supabaseAdmin
+        .from("blackbox_payment_orders")
+        .select("*")
+        .eq("id", order.id)
+        .single();
+      if (freshError) throw new Error(freshError.message);
+      currentOrder = freshOrder;
+      if (currentOrder.status === "COMPLETED") {
+        return { session: await findBlackboxPaymentSession(currentOrder), state: "COMPLETED" };
+      }
+    }
+  }
+
+  if (currentOrder.status !== "PROCESSING") {
+    return { session: null, state: currentOrder.status };
+  }
+
+  let session = await findBlackboxPaymentSession(currentOrder);
+  if (!session && !claimed) return { session: null, state: "PROCESSING" };
+
+  try {
+    if (!session) {
+      const { data, error } = await supabaseAdmin
+        .from("sessions")
+        .insert({
+          session_type: "BLACKBOX",
+          student_id: userId,
+          provider_id: null,
+          status: "PENDING",
+          max_duration_minutes: PRICING.SESSION_MINUTES,
+          amount_paid: Number(currentOrder.amount_paise) / 100,
+          cost_credits: 0,
+          is_paid_unlocked: true,
+          notes: `Razorpay BlackBox order ${currentOrder.merchant_order_id}`,
+        })
+        .select("*")
+        .single();
+      if (error) throw new Error(error.message);
+      session = data;
+    }
+
+    const { error: saveSessionError } = await supabaseAdmin
+      .from("blackbox_payment_orders")
+      .update({ session_id: session.id, updated_at: new Date().toISOString() })
+      .eq("id", currentOrder.id);
+    if (saveSessionError) throw new Error(saveSessionError.message);
+
+    if (currentOrder.referral_code_id) {
+      const { data: usedCode, error: codeError } = await supabaseAdmin
+        .from("blackbox_referral_codes")
+        .update({
+          is_used: true,
+          used_by: userId,
+          used_at: new Date().toISOString(),
+          reserved_order_id: null,
+        })
+        .eq("id", currentOrder.referral_code_id)
+        .eq("reserved_order_id", currentOrder.merchant_order_id)
+        .eq("is_used", false)
+        .select("id")
+        .maybeSingle();
+      if (codeError) throw new Error(codeError.message);
+      if (!usedCode) {
+        const { data: existingCode, error: existingCodeError } = await supabaseAdmin
+          .from("blackbox_referral_codes")
+          .select("id")
+          .eq("id", currentOrder.referral_code_id)
+          .eq("is_used", true)
+          .eq("used_by", userId)
+          .maybeSingle();
+        if (existingCodeError) throw new Error(existingCodeError.message);
+        if (!existingCode) throw new Error("Could not finalize the BlackBox referral code.");
+      }
+    }
+
+    const { error: completeError } = await supabaseAdmin
+      .from("blackbox_payment_orders")
+      .update({
+        status: "COMPLETED",
+        session_id: session.id,
+        razorpay_payment_id: paymentId,
+        updated_at: new Date().toISOString(),
+      })
+      .eq("id", currentOrder.id);
+    if (completeError) throw new Error(completeError.message);
+
+    return { session, state: "COMPLETED" };
+  } catch (err) {
+    if (!session) {
+      await supabaseAdmin
+        .from("blackbox_payment_orders")
+        .update({ status: "CREATED", updated_at: new Date().toISOString() })
+        .eq("id", currentOrder.id)
+        .eq("status", "PROCESSING");
+    }
+    throw err;
+  }
+}
+
+async function createBlackboxPaymentOrder(req, res) {
+  let reservedReferral = null;
+  let merchantOrderId = null;
+
+  try {
+    const priceInr = await getBlackboxPrice();
+    const referral = await findBlackboxReferralCode(req.body?.code);
+    const quote = getBlackboxQuote(priceInr, Number(referral?.discount_percent || 0));
+    merchantOrderId = `BB${Date.now()}${crypto.randomBytes(6).toString("hex").toUpperCase()}`;
+
+    const hasRazorpay =
+      Boolean(process.env.RAZORPAY_KEY_ID) &&
+      Boolean(process.env.RAZORPAY_KEY_SECRET) &&
+      !process.env.RAZORPAY_KEY_ID.includes("your_");
+    if (quote.amountPaise > 0 && !hasRazorpay) {
+      const error = new Error("Razorpay is not configured on the server.");
+      error.status = 503;
+      throw error;
+    }
+
+    if (referral) {
+      const { data, error } = await supabaseAdmin
+        .from("blackbox_referral_codes")
+        .update({ reserved_order_id: merchantOrderId })
+        .eq("id", referral.id)
+        .eq("is_used", false)
+        .is("reserved_order_id", null)
+        .select("id")
+        .maybeSingle();
+      if (error) throw new Error(error.message);
+      if (!data) throw new Error("This BlackBox referral code is invalid or has already been used.");
+      reservedReferral = referral;
+    }
+
+    const { data: order, error: orderError } = await supabaseAdmin
+      .from("blackbox_payment_orders")
+      .insert({
+        merchant_order_id: merchantOrderId,
+        user_id: req.profile.id,
+        referral_code_id: referral?.id || null,
+        price_inr: quote.priceInr,
+        discount_percent: quote.discountPercent,
+        amount_paise: quote.amountPaise,
+      })
+      .select("*")
+      .single();
+    if (orderError) throw new Error(orderError.message);
+
+    if (quote.amountPaise === 0) {
+      const completed = await completeBlackboxPayment(order, req.profile.id);
+      return res.status(201).json({
+        session: completed.session,
+        message: "Your BlackBox session is ready.",
+      });
+    }
+
+    const { default: Razorpay } = await import("razorpay");
+    const razorpay = new Razorpay({
+      key_id: process.env.RAZORPAY_KEY_ID,
+      key_secret: process.env.RAZORPAY_KEY_SECRET,
+    });
+    const razorpayOrder = await razorpay.orders.create({
+      amount: quote.amountPaise,
+      currency: "INR",
+      receipt: merchantOrderId,
+    });
+    const { error: saveOrderError } = await supabaseAdmin
+      .from("blackbox_payment_orders")
+      .update({ razorpay_order_id: razorpayOrder.id, updated_at: new Date().toISOString() })
+      .eq("id", order.id);
+    if (saveOrderError) throw new Error(saveOrderError.message);
+
+    res.status(201).json({
+      merchantOrderId,
+      order: razorpayOrder,
+      keyId: process.env.RAZORPAY_KEY_ID,
+      quote,
+    });
+  } catch (err) {
+    if (merchantOrderId) {
+      await supabaseAdmin
+        .from("blackbox_payment_orders")
+        .update({ status: "FAILED", updated_at: new Date().toISOString() })
+        .eq("merchant_order_id", merchantOrderId)
+        .eq("status", "CREATED");
+      if (reservedReferral) {
+        await supabaseAdmin
+          .from("blackbox_referral_codes")
+          .update({ reserved_order_id: null })
+          .eq("id", reservedReferral.id)
+          .eq("reserved_order_id", merchantOrderId);
+      }
+    }
+    res.status(err.status || 400).json({ message: err.message || "Could not start Razorpay checkout." });
+  }
+}
+
+async function verifyBlackboxPayment(req, res) {
+  try {
+    const { razorpay_order_id: razorpayOrderId, razorpay_payment_id: paymentId, razorpay_signature: signature } =
+      req.body || {};
+    if (!razorpayOrderId || !paymentId || !signature) {
+      return res.status(400).json({ message: "Missing Razorpay payment verification details." });
+    }
+
+    const { data: order, error } = await supabaseAdmin
+      .from("blackbox_payment_orders")
+      .select("*")
+      .eq("razorpay_order_id", razorpayOrderId)
+      .eq("user_id", req.profile.id)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!order) return res.status(404).json({ message: "BlackBox Razorpay order not found." });
+
+    const secret = process.env.RAZORPAY_KEY_SECRET;
+    if (!secret) {
+      const configError = new Error("Razorpay is not configured on the server.");
+      configError.status = 503;
+      throw configError;
+    }
+    const expectedSignature = crypto
+      .createHmac("sha256", secret)
+      .update(`${razorpayOrderId}|${paymentId}`)
+      .digest("hex");
+    const suppliedSignature = String(signature);
+    if (!/^[a-f0-9]{64}$/i.test(suppliedSignature)) {
+      return res.status(400).json({ message: "Payment signature verification failed." });
+    }
+    const expectedBuffer = Buffer.from(expectedSignature, "hex");
+    const suppliedBuffer = Buffer.from(suppliedSignature, "hex");
+    if (
+      expectedBuffer.length !== suppliedBuffer.length ||
+      !crypto.timingSafeEqual(expectedBuffer, suppliedBuffer)
+    ) {
+      return res.status(400).json({ message: "Payment signature verification failed." });
+    }
+
+    if (order.status === "COMPLETED") {
+      return res.json({
+        state: "COMPLETED",
+        session: await findBlackboxPaymentSession(order),
+      });
+    }
+    if (order.status === "FAILED") {
+      return res.status(400).json({ message: "This BlackBox payment order is no longer active." });
+    }
+
+    const completed = await completeBlackboxPayment(order, req.profile.id, paymentId);
+    res.json(completed);
+  } catch (err) {
+    res.status(err.status || 400).json({ message: err.message || "Could not verify Razorpay payment." });
   }
 }
 
@@ -871,7 +1183,9 @@ module.exports = {
   bookExpertSession,
   startPeerChat,
   unlockPeerChat,
-  startBlackboxVoice,
+  getBlackboxQuoteForUser,
+  createBlackboxPaymentOrder,
+  verifyBlackboxPayment,
   submitEmergencyContact,
   unlockSound,
   recordSoundPlay,

@@ -18,6 +18,10 @@ router.post("/assign-role", admin.assignRole);
 router.post("/grant-credits", admin.grantCredits);
 router.get("/referral-codes", admin.getReferralCodes);
 router.post("/referral-codes", admin.generateReferralCode);
+router.get("/blackbox/settings", admin.getBlackboxSettings);
+router.patch("/blackbox/settings", admin.updateBlackboxSettings);
+router.get("/blackbox/referral-codes", admin.getBlackboxReferralCodes);
+router.post("/blackbox/referral-codes", admin.generateBlackboxReferralCode);
 
 // Activity
 router.get("/sessions", admin.getSessions);

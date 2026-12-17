@@ -28,7 +28,9 @@ router.get("/sessions/:sessionId/messages", userCtrl.getPeerMessages);
 // BlackBox
 router.get("/blackbox/experts", userCtrl.getBlackboxExperts);
 router.post("/blackbox/book", userCtrl.bookBlackboxSlot);
-router.post("/blackbox/voice", userCtrl.startBlackboxVoice);
+router.post("/blackbox/quote", userCtrl.getBlackboxQuoteForUser);
+router.post("/blackbox/payment/order", userCtrl.createBlackboxPaymentOrder);
+router.post("/blackbox/payment/verify", userCtrl.verifyBlackboxPayment);
 
 // Sound Therapy
 router.post("/sounds/:id/unlock", userCtrl.unlockSound);

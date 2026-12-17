@@ -112,9 +112,9 @@ app.use(
     "/user/wallet",
     "/api/user/appointments",
     "/api/user/blackbox/book",
-    "/api/user/blackbox/voice",
+    "/api/user/blackbox/payment",
     "/user/blackbox/book",
-    "/user/blackbox/voice",
+    "/user/blackbox/payment",
   ],
   sensitiveActionLimiter
 );
