@@ -41,6 +41,7 @@ const envOrigins = (process.env.CLIENT_URL || "")
 const allowedOrigins = Array.from(
   new Set([
     ...envOrigins,
+    "https://aurenity.in",
     "https://www.aurenity.in",
     "http://localhost:5500",
     "http://127.0.0.1:5500",

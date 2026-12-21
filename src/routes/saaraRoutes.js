@@ -1,7 +1,10 @@
 const express = require("express");
 const { requireAuth, allowRoles } = require("../middleware/auth");
 const { supabaseAdmin } = require("../config/supabase");
-const { authenticateSaaraProfile } = require("../services/saaraAuth");
+const {
+  authenticateSaaraProfile,
+  fetchSaaraApi,
+} = require("../services/saaraAuth");
 
 const router = express.Router();
 router.use(requireAuth, allowRoles("USER", "ADMIN"));
@@ -74,7 +77,10 @@ async function getSaaraHeaders(profile, forceRefresh = false) {
 router.post("/conversation", async (req, res) => {
   try {
     const headers = await getSaaraHeaders(req.profile || req.user);
-    const listRes = await fetch(`${SAARA_API_BASE}/conversations`, { headers });
+    const listRes = await fetchSaaraApi(
+      `${SAARA_API_BASE}/conversations`,
+      { headers },
+    );
     const listText = await listRes.text();
     if (!listRes.ok) {
       return res.status(listRes.status).json({
@@ -106,7 +112,7 @@ router.post("/conversation", async (req, res) => {
 
     res.json(JSON.parse(createText));
   } catch (err) {
-    console.error("POST /conversation proxy error:", err.message);
+    console.error("POST /conversation proxy error:", err);
     res.status(502).json({ message: err.message });
   }
 });
@@ -115,7 +121,10 @@ router.post("/conversation", async (req, res) => {
 router.get("/history", async (req, res) => {
   try {
     const headers = await getSaaraHeaders(req.profile || req.user);
-    const listRes = await fetch(`${SAARA_API_BASE}/conversations`, { headers });
+    const listRes = await fetchSaaraApi(
+      `${SAARA_API_BASE}/conversations`,
+      { headers },
+    );
     const listText = await listRes.text();
     if (!listRes.ok) {
       return res.status(listRes.status).json({
@@ -132,7 +141,7 @@ router.get("/history", async (req, res) => {
       return res.json({ messages: [] });
     }
 
-    const historyRes = await fetch(
+    const historyRes = await fetchSaaraApi(
       `${SAARA_API_BASE}/conversations/${encodeURIComponent(conversationId)}/messages?limit=100`,
       { headers },
     );
@@ -155,9 +164,10 @@ router.get("/history", async (req, res) => {
 router.get("/daily-usage", async (req, res) => {
   try {
     const headers = await getSaaraHeaders(req.profile || req.user);
-    const usageRes = await fetch(`${SAARA_API_BASE}/voice/daily-usage`, {
-      headers,
-    });
+    const usageRes = await fetchSaaraApi(
+      `${SAARA_API_BASE}/voice/daily-usage`,
+      { headers },
+    );
 
     const text = await usageRes.text();
     if (!usageRes.ok) {
@@ -178,9 +188,10 @@ router.get("/daily-usage", async (req, res) => {
 router.get("/memory-consent", async (req, res) => {
   try {
     const headers = await getSaaraHeaders(req.profile || req.user);
-    const consentRes = await fetch(`${SAARA_API_BASE}/memory/consent`, {
-      headers,
-    });
+    const consentRes = await fetchSaaraApi(
+      `${SAARA_API_BASE}/memory/consent`,
+      { headers },
+    );
 
     const text = await consentRes.text();
     if (!consentRes.ok) {
@@ -201,11 +212,14 @@ router.get("/memory-consent", async (req, res) => {
 router.post("/memory-consent", async (req, res) => {
   try {
     const headers = await getSaaraHeaders(req.profile || req.user);
-    const saveRes = await fetch(`${SAARA_API_BASE}/memory/consent`, {
-      method: "PUT",
-      headers,
-      body: JSON.stringify({ granted: Boolean(req.body?.granted) }),
-    });
+    const saveRes = await fetchSaaraApi(
+      `${SAARA_API_BASE}/memory/consent`,
+      {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ granted: Boolean(req.body?.granted) }),
+      },
+    );
 
     const text = await saveRes.text();
     if (!saveRes.ok) {
@@ -226,11 +240,14 @@ router.post("/memory-consent", async (req, res) => {
 router.post("/ticket", async (req, res) => {
   try {
     const headers = await getSaaraHeaders(req.profile || req.user);
-    const ticketRes = await fetch(`${SAARA_API_BASE}/voice/session-ticket`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ conversation_id: req.body?.conversationId }),
-    });
+    const ticketRes = await fetchSaaraApi(
+      `${SAARA_API_BASE}/voice/session-ticket`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ conversation_id: req.body?.conversationId }),
+      },
+    );
 
     if (ticketRes.status === 403) {
       return res

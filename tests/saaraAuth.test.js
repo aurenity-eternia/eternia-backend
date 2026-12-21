@@ -2,7 +2,10 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const { test } = require("node:test");
 
-const { authenticateSaaraProfile } = require("../src/services/saaraAuth");
+const {
+  authenticateSaaraProfile,
+  fetchSaaraApi,
+} = require("../src/services/saaraAuth");
 
 function fakeResponse(status, body) {
   return {
@@ -81,5 +84,48 @@ test("refuses to derive an identity without the bridge secret", async () => {
     } else {
       process.env.SAARA_BRIDGE_SECRET = previousSecret;
     }
+  }
+});
+
+test("retries transient Mizu fetch failures", async () => {
+  const previousFetch = global.fetch;
+  let calls = 0;
+  global.fetch = async () => {
+    calls += 1;
+    if (calls < 3) {
+      throw new TypeError("fetch failed");
+    }
+    return fakeResponse(200, { status: "ok" });
+  };
+
+  try {
+    const response = await fetchSaaraApi(
+      "https://mizu.test/api/v1/conversations",
+    );
+
+    assert.equal(response.status, 200);
+    assert.equal(calls, 3);
+  } finally {
+    global.fetch = previousFetch;
+  }
+});
+
+test("does not retry non-network fetch errors", async () => {
+  const previousFetch = global.fetch;
+  let calls = 0;
+  const failure = new TypeError("invalid URL");
+  global.fetch = async () => {
+    calls += 1;
+    throw failure;
+  };
+
+  try {
+    await assert.rejects(
+      () => fetchSaaraApi("https://mizu.test/api/v1/conversations"),
+      (error) => error === failure,
+    );
+    assert.equal(calls, 1);
+  } finally {
+    global.fetch = previousFetch;
   }
 });

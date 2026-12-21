@@ -1,5 +1,41 @@
 const crypto = require("crypto");
 
+const FETCH_RETRY_DELAYS_MS = [250, 750];
+const TRANSIENT_NETWORK_ERROR_CODES = new Set([
+  "ECONNREFUSED",
+  "ECONNRESET",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "EAI_AGAIN",
+  "ETIMEDOUT",
+  "ENOTFOUND",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+async function fetchSaaraApi(url, options) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await fetch(url, options);
+    } catch (error) {
+      const causeCode = error?.cause?.code;
+      const isTransientNetworkError =
+        error instanceof TypeError &&
+        (error.message === "fetch failed" ||
+          TRANSIENT_NETWORK_ERROR_CODES.has(causeCode));
+
+      if (!isTransientNetworkError || attempt >= FETCH_RETRY_DELAYS_MS.length) {
+        throw error;
+      }
+
+      await new Promise((resolve) => {
+        setTimeout(resolve, FETCH_RETRY_DELAYS_MS[attempt]);
+      });
+    }
+  }
+}
+
 function deriveSaaraIdentity(profile) {
   if (!profile?.id) {
     throw new Error("Eternia profile ID is required for Saara authentication.");
@@ -26,7 +62,7 @@ async function postJson(path, body) {
     process.env.SAARA_API_BASE_URL || "https://mizu-z65c.onrender.com/api/v1"
   ).replace(/\/+$/, "");
 
-  return fetch(`${saaraApiBase}${path}`, {
+  return fetchSaaraApi(`${saaraApiBase}${path}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -80,4 +116,5 @@ async function authenticateSaaraProfile(profile) {
 module.exports = {
   authenticateSaaraProfile,
   deriveSaaraIdentity,
+  fetchSaaraApi,
 };
