@@ -2,7 +2,8 @@ const { supabaseAdmin } = require("../config/supabase");
 const { createAuthAccount } = require("../services/account");
 const { hashToken, generateCode } = require("../utils/crypto");
 
-const { getAllPricing } = require("../services/pricingService");
+const { getAllPricing, getServiceRule } = require("../services/pricingService");
+const { getRefundPolicy, processRefundRequest } = require("../services/refundService");
 
 async function logAudit(eventType, actorLabel, sourceTable, category = "ADMIN", metadata = {}) {
   await supabaseAdmin.from("audit_logs").insert({
@@ -924,17 +925,35 @@ async function updateServicePricing(req, res) {
   try {
     const { serviceKey } = req.params;
     const { price_eternian, duration_minutes, free_messages_limit, is_free } = req.body;
+    const editableKeys = new Set(["EXPERT_VIDEO", "PEER_CHAT", "BLACKBOX_VOICE", "SOUND_THERAPY"]);
+    const price = Number(price_eternian);
+    if (!editableKeys.has(serviceKey)) {
+      return res.status(400).json({ message: "Unknown service pricing key." });
+    }
+    if (!Number.isFinite(price) || price < 0 || price > 100000) {
+      return res.status(400).json({ message: "Price must be between 0 and 100000 ETN." });
+    }
+    const current = await getServiceRule(serviceKey);
+    const duration = Number(duration_minutes ?? current.duration_minutes ?? 30);
+    const freeLimit = Number(free_messages_limit ?? current.free_messages_limit ?? 0);
+    const serviceIsFree = is_free === undefined ? Boolean(current.is_free) : Boolean(is_free);
+    if (!Number.isFinite(duration) || duration < 1 || duration > 1440) {
+      return res.status(400).json({ message: "Duration must be between 1 and 1440 minutes." });
+    }
+    if (!Number.isFinite(freeLimit) || freeLimit < 0 || freeLimit > 1000) {
+      return res.status(400).json({ message: "Free message limit must be between 0 and 1000." });
+    }
 
     const { data, error } = await supabaseAdmin
       .from("service_pricing")
-      .update({
-        price_eternian: Boolean(is_free) ? 0 : Math.max(0, Number(price_eternian) || 0),
-        duration_minutes: Math.max(1, Number(duration_minutes) || 30),
-        free_messages_limit: Math.max(0, Number(free_messages_limit) || 0),
-        is_free: Boolean(is_free),
+      .upsert({
+        service_key: serviceKey,
+        price_eternian: serviceIsFree ? 0 : price,
+        duration_minutes: duration,
+        free_messages_limit: freeLimit,
+        is_free: serviceIsFree,
         updated_at: new Date().toISOString(),
-      })
-      .eq("service_key", serviceKey)
+      }, { onConflict: "service_key" })
       .select("*")
       .single();
 
@@ -951,6 +970,105 @@ async function updateServicePricing(req, res) {
     res.json({ service: data });
   } catch (err) {
     res.status(400).json({ message: err.message });
+  }
+}
+
+async function getAdminRefundPolicy(req, res, next) {
+  try {
+    res.json({ policy: await getRefundPolicy() });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function updateAdminRefundPolicy(req, res) {
+  try {
+    const values = {
+      user_early_cutoff_hours: Number(req.body.user_early_cutoff_hours),
+      user_early_refund_percent: Number(req.body.user_early_refund_percent),
+      user_late_refund_percent: Number(req.body.user_late_refund_percent),
+      provider_refund_percent: Number(req.body.provider_refund_percent),
+      provider_review_sla_hours: Number(req.body.provider_review_sla_hours),
+    };
+    if (!Number.isFinite(values.user_early_cutoff_hours) || values.user_early_cutoff_hours < 0 || values.user_early_cutoff_hours > 168) {
+      return res.status(400).json({ message: "User cancellation cutoff must be between 0 and 168 hours." });
+    }
+    for (const key of ["user_early_refund_percent", "user_late_refund_percent", "provider_refund_percent"]) {
+      if (!Number.isFinite(values[key]) || values[key] < 0 || values[key] > 100) {
+        return res.status(400).json({ message: "Refund percentages must be between 0 and 100." });
+      }
+    }
+    if (!Number.isInteger(values.provider_review_sla_hours) || values.provider_review_sla_hours < 1 || values.provider_review_sla_hours > 168) {
+      return res.status(400).json({ message: "Provider refund review time must be between 1 and 168 hours." });
+    }
+    const { data, error } = await supabaseAdmin
+      .from("refund_policy")
+      .upsert({ policy_key: "default", ...values, updated_at: new Date().toISOString() }, { onConflict: "policy_key" })
+      .select("*")
+      .single();
+    if (error) throw new Error(error.message);
+    await logAudit("REFUND_POLICY_UPDATED", req.profile.username, "refund_policy", "ECONOMY", values);
+    res.json({ policy: data });
+  } catch (err) {
+    res.status(400).json({ message: err.message || "Could not update refund policy." });
+  }
+}
+
+async function getRefundRequests(req, res, next) {
+  try {
+    const { data: refunds, error } = await supabaseAdmin
+      .from("refund_requests")
+      .select("*")
+      .order("created_at", { ascending: false })
+      .limit(500);
+    if (error) throw new Error(error.message);
+    const sessionIds = (refunds || []).map((item) => item.session_id);
+    const userIds = (refunds || []).map((item) => item.user_id);
+    const [{ data: sessions, error: sessionError }, { data: users, error: userError }] = await Promise.all([
+      sessionIds.length
+        ? supabaseAdmin.from("sessions").select("id, session_type, scheduled_at, status, provider_id").in("id", sessionIds)
+        : Promise.resolve({ data: [], error: null }),
+      userIds.length
+        ? supabaseAdmin.from("profiles").select("id, username, registration_type").in("id", userIds)
+        : Promise.resolve({ data: [], error: null }),
+    ]);
+    if (sessionError) throw new Error(sessionError.message);
+    if (userError) throw new Error(userError.message);
+    const sessionMap = new Map((sessions || []).map((session) => [session.id, session]));
+    const userMap = new Map((users || []).map((user) => [user.id, user]));
+    res.json({
+      refunds: (refunds || []).map((refund) => ({
+        ...refund,
+        session: sessionMap.get(refund.session_id) || null,
+        user: userMap.get(refund.user_id) || null,
+      })),
+    });
+  } catch (err) {
+    next(err);
+  }
+}
+
+async function reviewRefundRequest(req, res) {
+  try {
+    const action = String(req.body.action || "").toUpperCase();
+    if (!["APPROVE", "REJECT"].includes(action)) {
+      return res.status(400).json({ message: "Choose approve or reject." });
+    }
+    const refund = await processRefundRequest({
+      refundId: req.params.id,
+      adminId: req.profile.id,
+      approve: action === "APPROVE",
+      adminNote: String(req.body.note || "").slice(0, 1000),
+    });
+    await logAudit(action === "APPROVE" ? "REFUND_APPROVED" : "REFUND_REJECTED", req.profile.username, "refund_requests", "ECONOMY", {
+      refundId: refund.id,
+      sessionId: refund.session_id,
+      refundAmount: refund.refund_amount,
+      paymentMethod: refund.payment_method,
+    });
+    res.json({ refund, message: action === "APPROVE" ? "Refund processed." : "Refund request rejected." });
+  } catch (err) {
+    res.status(400).json({ message: err.message || "Could not review refund request." });
   }
 }
 
@@ -1384,6 +1502,10 @@ module.exports = {
   getAuditLogs,
   getServicePricing,
   updateServicePricing,
+  getAdminRefundPolicy,
+  updateAdminRefundPolicy,
+  getRefundRequests,
+  reviewRefundRequest,
   getAdminDashboard,
   createInstitute,
   createSpoc,

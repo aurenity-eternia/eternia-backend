@@ -1,5 +1,6 @@
 const crypto = require("crypto");
 const { supabaseAdmin } = require("../config/supabase");
+const { cancelSessionAndRequestRefund } = require("../services/refundService");
 
 const ALLOWED_PEER_ROLES = new Set(["PEER", "PEER_TO_PEER"]);
 
@@ -248,6 +249,7 @@ async function respondToMentorBooking(req, res) {
         .from("sessions")
         .update({ status: "APPROVED" })
         .eq("id", sessionId)
+        .eq("status", "PENDING")
         .select("*")
         .single();
 
@@ -256,47 +258,58 @@ async function respondToMentorBooking(req, res) {
     }
 
     if (action === "DECLINE") {
-      await supabaseAdmin
-        .from("sessions")
-        .update({ status: "CANCELLED" })
-        .eq("id", sessionId);
-
-      if (session.slot_id) {
-        await supabaseAdmin
-          .from("mentor_availability_slots")
-          .update({ is_booked: false, booked_by: null, session_id: null })
-          .eq("id", session.slot_id);
-      }
-
-      const refundAmount = Number(session.cost_credits || session.credits_used || 10);
-      if (session.student_id && refundAmount > 0) {
-        const { data: studentProf } = await supabaseAdmin
-          .from("profiles")
-          .select("credits_balance")
-          .eq("id", session.student_id)
-          .single();
-
-        if (studentProf) {
-          await supabaseAdmin
-            .from("profiles")
-            .update({ credits_balance: Number(studentProf.credits_balance || 0) + refundAmount })
-            .eq("id", session.student_id);
-
-          await supabaseAdmin.from("transactions").insert({
-            user_id: session.student_id,
-            amount: refundAmount,
-            type: "CREDIT",
-            description: "Refund: Mentor declined requested session slot",
-          });
-        }
-      }
-
-      return res.json({ message: "Booking declined and student refunded." });
+      const refund = await cancelSessionAndRequestRefund({
+        session,
+        actor: "PROVIDER",
+        actorRole: "MENTOR",
+        reason: "Mentor declined the booking request",
+      });
+      return res.json({
+        message: `Booking declined. A ${refund.refund_percent}% refund is pending admin review.`,
+        refundRequest: refund,
+      });
     }
 
     return res.status(400).json({ message: "Invalid action. Use ACCEPT or DECLINE." });
   } catch (err) {
     res.status(400).json({ message: err.message });
+  }
+}
+
+async function cancelProviderSession(req, res) {
+  try {
+    const { sessionId } = req.params;
+    const role = String(req.profile.role || "").toUpperCase();
+    const { data: session, error } = await supabaseAdmin
+      .from("sessions")
+      .select("*")
+      .eq("id", sessionId)
+      .eq("provider_id", req.profile.id)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!session) return res.status(404).json({ message: "Session not found." });
+    const allowedType = role === "MENTOR"
+      ? "APPOINTMENT"
+      : ["PEER_TO_PEER", "PEER"].includes(role)
+        ? "PEER"
+        : "BLACKBOX";
+    if (String(session.session_type || "").toUpperCase() !== allowedType) {
+      return res.status(403).json({ message: "You cannot cancel this session type." });
+    }
+
+    const refund = await cancelSessionAndRequestRefund({
+      session,
+      actor: "PROVIDER",
+      actorRole: role,
+      reason: req.body?.reason || `${role} cancelled the session`,
+    });
+    res.json({
+      sessionId,
+      refundRequest: refund,
+      message: `Session cancelled. A ${refund.refund_percent}% refund is pending admin review.`,
+    });
+  } catch (err) {
+    res.status(400).json({ message: err.message || "Could not cancel session." });
   }
 }
 
@@ -500,6 +513,7 @@ async function completeSession(req, res) {
       .from("sessions")
       .update({ status: "COMPLETED", notes: notes || undefined })
       .eq("id", sessionId)
+      .neq("status", "CANCELLED")
       .select("*")
       .single();
 
@@ -517,6 +531,7 @@ module.exports = {
   addMentorAvailabilitySlot,
   deleteMentorAvailabilitySlot,
   respondToMentorBooking,
+  cancelProviderSession,
   getPeerDashboard,
   getSessionMessages,
   flagSessionForSafety,

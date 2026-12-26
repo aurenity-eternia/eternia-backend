@@ -15,6 +15,11 @@ router.patch("/mentor/profile", allowRoles("MENTOR", "ADMIN"), staffCtrl.updateM
 router.post("/mentor/availability", allowRoles("MENTOR", "ADMIN"), staffCtrl.addMentorAvailabilitySlot);
 router.delete("/mentor/availability/:slotId", allowRoles("MENTOR", "ADMIN"), staffCtrl.deleteMentorAvailabilitySlot);
 router.patch("/mentor/sessions/:sessionId/respond", allowRoles("MENTOR", "ADMIN"), staffCtrl.respondToMentorBooking);
+router.post(
+  "/sessions/:sessionId/cancel",
+  allowRoles("MENTOR", "PEER_TO_PEER", "BLACKBOX_MENTOR"),
+  staffCtrl.cancelProviderSession
+);
 
 // Peer Supporter (Chat)
 router.get("/peer", allowRoles("PEER_TO_PEER", "ADMIN"), staffCtrl.getPeerDashboard);

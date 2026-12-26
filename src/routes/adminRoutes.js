@@ -58,6 +58,10 @@ router.get("/audit-logs", admin.getAuditLogs);
 
 router.get("/pricing", admin.getServicePricing);
 router.patch("/pricing/:serviceKey", admin.updateServicePricing);
+router.get("/refund-policy", admin.getAdminRefundPolicy);
+router.patch("/refund-policy", admin.updateAdminRefundPolicy);
+router.get("/refund-requests", admin.getRefundRequests);
+router.patch("/refund-requests/:id", admin.reviewRefundRequest);
 
 router.post("/institutes", admin.createInstitute);
 router.post("/spocs", admin.createSpoc);

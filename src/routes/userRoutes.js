@@ -8,10 +8,13 @@ router.use(requireAuth, allowRoles("USER", "ADMIN"));
 
 router.get("/dashboard", userCtrl.getUserDashboard);
 router.patch("/profile", userCtrl.updateProfileDetails);
+router.post("/sessions/:sessionId/cancel", userCtrl.cancelMySession);
 
 // Wallet
 router.post("/wallet/order", userCtrl.createWalletOrder);
 router.post("/wallet/verify", userCtrl.verifyWalletPayment);
+router.post("/payments/service/order", userCtrl.createServicePaymentOrder);
+router.post("/payments/service/verify", userCtrl.verifyServicePayment);
 
 // Expert Connect
 router.get("/experts", userCtrl.getExperts);

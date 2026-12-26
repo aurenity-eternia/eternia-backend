@@ -1,5 +1,7 @@
 const { supabaseAdmin } = require("../config/supabase");
 const crypto = require("crypto");
+const { getAllPricing, getServiceRule } = require("../services/pricingService");
+const { cancelSessionAndRequestRefund } = require("../services/refundService");
 
 const PEER_ROLES = ["PEER_TO_PEER", "peer_to_peer", "PEER", "peer"];
 
@@ -97,9 +99,15 @@ async function getUserDashboard(req, res, next) {
       (p) => p.id !== userId && PEER_ROLES.includes(String(p.role || "").trim())
     );
 
+    const { map: configuredPricing } = await getAllPricing();
     res.json({
       profile,
-      pricing: PRICING,
+      pricing: {
+        ...PRICING,
+        EXPERT_VIDEO: { ...PRICING.EXPERT_VIDEO, ...configuredPricing.EXPERT_VIDEO },
+        PEER_CHAT: { ...PRICING.PEER_CHAT, ...configuredPricing.PEER_CHAT },
+        BLACKBOX_VOICE: { ...PRICING.BLACKBOX_VOICE, ...configuredPricing.BLACKBOX_VOICE },
+      },
       mentors: mentors || [],
       peers: verifiedPeers,
       sessions: sessions || [],
@@ -135,6 +143,9 @@ async function updateProfileDetails(req, res, next) {
 // 2. Wallet: Convert Real Money (INR) -> Eternian Money (1 INR = 1 Eternian)
 async function createWalletOrder(req, res) {
   try {
+    if (String(req.profile.registration_type || "").toUpperCase() !== "SPOC") {
+      return res.status(403).json({ message: "Wallet top-ups are available only for SPOC accounts." });
+    }
     const amountInr = Number(req.body.amountInr || req.body.amount || 0);
     if (!amountInr || amountInr < 1) {
       return res.status(400).json({ message: "Please enter an amount of at least ₹1." });
@@ -147,41 +158,7 @@ async function createWalletOrder(req, res) {
       !process.env.RAZORPAY_KEY_ID.includes("your_");
 
     if (!hasRazorpay) {
-      const demoOrderId = `demo_${Date.now()}`;
-
-      await supabaseAdmin.from("wallet_orders").insert({
-        user_id: req.profile.id,
-        razorpay_order_id: demoOrderId,
-        amount_inr: amountInr,
-        eternian_coins: coins,
-        status: "PAID",
-      });
-
-      const { data: profile } = await supabaseAdmin
-        .from("profiles")
-        .select("credits_balance")
-        .eq("id", req.profile.id)
-        .single();
-
-      const updatedBalance = (profile?.credits_balance || 0) + coins;
-
-      await supabaseAdmin
-        .from("profiles")
-        .update({ credits_balance: updatedBalance })
-        .eq("id", req.profile.id);
-
-      await supabaseAdmin.from("credit_transactions").insert({
-        profile_id: req.profile.id,
-        amount: coins,
-        tx_type: "EARNED",
-        reason: `Wallet Top-Up (₹${amountInr} → ${coins} Eternian)`,
-      });
-
-      return res.json({
-        demoMode: true,
-        message: `Added ${coins} Eternian Money to your wallet!`,
-        credits_balance: updatedBalance,
-      });
+      return res.status(503).json({ message: "Razorpay is not configured on the server." });
     }
 
     const { default: Razorpay } = await import("razorpay");
@@ -219,6 +196,9 @@ async function createWalletOrder(req, res) {
 
 async function verifyWalletPayment(req, res) {
   try {
+    if (String(req.profile.registration_type || "").toUpperCase() !== "SPOC") {
+      return res.status(403).json({ message: "Wallet top-ups are available only for SPOC accounts." });
+    }
     const orderId = req.body.razorpay_order_id || req.body.orderId;
     const { razorpay_payment_id, razorpay_signature } = req.body;
 
@@ -289,6 +269,116 @@ async function verifyWalletPayment(req, res) {
   }
 }
 
+async function createServicePaymentOrder(req, res) {
+  try {
+    if (String(req.profile.registration_type || "").toUpperCase() !== "INDIVIDUAL") {
+      return res.status(403).json({ message: "Direct payments are available only for individual accounts." });
+    }
+
+    const serviceKey = String(req.body.serviceKey || "").trim().toUpperCase();
+    let amountInr = 0;
+    let metadata = {};
+    if (serviceKey === "EXPERT_CONNECT") {
+      const pricing = await getServiceRule("EXPERT_VIDEO");
+      amountInr = pricing.is_free ? 0 : Number(pricing.price_eternian);
+    } else if (serviceKey === "PEER_CONNECT") {
+      const pricing = await getServiceRule("PEER_CHAT");
+      amountInr = pricing.is_free ? 0 : Number(pricing.price_eternian);
+    }
+    else if (serviceKey === "SOUND_THERAPY") {
+      const soundId = String(req.body.soundId || "").trim();
+      if (!soundId) return res.status(400).json({ message: "A sound track is required." });
+      const { data: sound, error } = await supabaseAdmin
+        .from("wellbeing_sounds")
+        .select("id, title, price_eternian, is_paid")
+        .eq("id", soundId)
+        .maybeSingle();
+      if (error) throw new Error(error.message);
+      if (!sound || !sound.is_paid || Number(sound.price_eternian) <= 0) {
+        return res.status(400).json({ message: "This sound track does not require payment." });
+      }
+      amountInr = Number(sound.price_eternian);
+      metadata = { soundId: sound.id, title: sound.title };
+    } else {
+      return res.status(400).json({ message: "Unsupported service payment." });
+    }
+
+    const hasRazorpay = Boolean(process.env.RAZORPAY_KEY_ID) &&
+      Boolean(process.env.RAZORPAY_KEY_SECRET) &&
+      !process.env.RAZORPAY_KEY_ID.includes("your_");
+    if (!hasRazorpay) {
+      return res.status(503).json({ message: "Razorpay is not configured on the server." });
+    }
+
+    const merchantOrderId = `svc_${crypto.randomBytes(12).toString("hex")}`;
+    const amountPaise = Math.round(amountInr * 100);
+    const { data: payment, error } = await supabaseAdmin
+      .from("service_payment_orders")
+      .insert({ merchant_order_id: merchantOrderId, user_id: req.profile.id, service_key: serviceKey, amount_paise: amountPaise, metadata })
+      .select("id")
+      .single();
+    if (error) throw new Error(error.message);
+
+    const { default: Razorpay } = await import("razorpay");
+    const razorpay = new Razorpay({ key_id: process.env.RAZORPAY_KEY_ID, key_secret: process.env.RAZORPAY_KEY_SECRET });
+    const razorpayOrder = await razorpay.orders.create({ amount: amountPaise, currency: "INR", receipt: merchantOrderId });
+    const { error: updateError } = await supabaseAdmin
+      .from("service_payment_orders")
+      .update({ razorpay_order_id: razorpayOrder.id, updated_at: new Date().toISOString() })
+      .eq("id", payment.id);
+    if (updateError) throw new Error(updateError.message);
+
+    res.json({ merchantOrderId, serviceKey, amountInr, order: razorpayOrder, keyId: process.env.RAZORPAY_KEY_ID });
+  } catch (err) {
+    res.status(err.status || 400).json({ message: err.message || "Could not start payment." });
+  }
+}
+
+async function verifyServicePayment(req, res) {
+  try {
+    if (String(req.profile.registration_type || "").toUpperCase() !== "INDIVIDUAL") {
+      return res.status(403).json({ message: "Direct payments are available only for individual accounts." });
+    }
+    const merchantOrderId = String(req.body.merchantOrderId || "").trim();
+    const razorpayOrderId = String(req.body.razorpay_order_id || "").trim();
+    const paymentId = String(req.body.razorpay_payment_id || "").trim();
+    const signature = String(req.body.razorpay_signature || "").trim();
+    if (!merchantOrderId || !razorpayOrderId || !paymentId || !signature) {
+      return res.status(400).json({ message: "Missing Razorpay payment details." });
+    }
+
+    const { data: order, error } = await supabaseAdmin
+      .from("service_payment_orders")
+      .select("*")
+      .eq("merchant_order_id", merchantOrderId)
+      .eq("user_id", req.profile.id)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!order) return res.status(404).json({ message: "Payment order not found." });
+    if (order.status === "COMPLETED") return res.json({ paid: true, order });
+    if (order.razorpay_order_id !== razorpayOrderId) {
+      return res.status(400).json({ message: "Razorpay order mismatch." });
+    }
+    const expected = crypto.createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+      .update(`${razorpayOrderId}|${paymentId}`).digest("hex");
+    const expectedBuffer = Buffer.from(expected, "hex");
+    const suppliedBuffer = Buffer.from(signature, "hex");
+    if (!/^[a-f0-9]{64}$/i.test(signature) || expectedBuffer.length !== suppliedBuffer.length || !crypto.timingSafeEqual(expectedBuffer, suppliedBuffer)) {
+      return res.status(400).json({ message: "Payment signature verification failed." });
+    }
+
+    const { error: updateError } = await supabaseAdmin
+      .from("service_payment_orders")
+      .update({ status: "COMPLETED", razorpay_payment_id: paymentId, updated_at: new Date().toISOString() })
+      .eq("id", order.id)
+      .eq("status", "CREATED");
+    if (updateError) throw new Error(updateError.message);
+    res.json({ paid: true, order: { ...order, status: "COMPLETED", razorpay_payment_id: paymentId } });
+  } catch (err) {
+    res.status(400).json({ message: err.message || "Payment verification failed." });
+  }
+}
+
 // 3. Expert Connect: 10 Eternian Money for up to 30 mins Video Call
 async function getExperts(req, res, next) {
   try {
@@ -310,7 +400,8 @@ async function bookExpertSession(req, res) {
     const { scheduledAt, notes } = req.body;
     if (!expertId) return res.status(400).json({ message: "Please select an expert mentor." });
 
-    const cost = PRICING.EXPERT_VIDEO.price_eternian;
+    const expertPricing = await getServiceRule("EXPERT_VIDEO");
+    const cost = expertPricing.is_free ? 0 : Number(expertPricing.price_eternian);
 
     const remainingBalance = await deductWallet(
       req.profile.id,
@@ -392,8 +483,11 @@ async function startPeerChat(req, res) {
 
     if (findErr) throw new Error(findErr.message);
 
-    if (existingSessions && existingSessions.length > 0) {
-      const primary = existingSessions[0];
+    const reusableSessions = (existingSessions || []).filter(
+      (item) => String(item.status || "").toUpperCase() !== "CANCELLED"
+    );
+    if (reusableSessions.length > 0) {
+      const primary = reusableSessions[0];
 
       if (primary.status !== "ACTIVE") {
         await supabaseAdmin
@@ -403,7 +497,7 @@ async function startPeerChat(req, res) {
         primary.status = "ACTIVE";
       }
 
-      const sessionIds = existingSessions.map((s) => s.id);
+      const sessionIds = reusableSessions.map((s) => s.id);
       const { data: messages, error: msgErr } = await supabaseAdmin
         .from("chat_messages")
         .select("*, sender:sender_id(username)")
@@ -439,13 +533,35 @@ async function startPeerChat(req, res) {
 async function unlockPeerChat(req, res) {
   try {
     const sessionId = req.body.sessionId || req.params.id;
-    const cost = PRICING.PEER_CHAT.price_eternian;
+    const peerPricing = await getServiceRule("PEER_CHAT");
+    const cost = peerPricing.is_free ? 0 : Number(peerPricing.price_eternian);
+    const isIndividual = String(req.profile.registration_type || "").toUpperCase() === "INDIVIDUAL";
+    let remainingBalance = null;
 
-    const remainingBalance = await deductWallet(
-      req.profile.id,
-      cost,
-      `Peer Connect Chat (${PRICING.SESSION_MINUTES} min)`
-    );
+    if (isIndividual) {
+      const paymentOrderId = req.body.paymentOrderId;
+      if (!paymentOrderId) return res.status(402).json({ message: "Payment is required to unlock Peer Connect." });
+      const { data: payment, error: paymentError } = await supabaseAdmin
+        .from("service_payment_orders")
+        .select("id, service_key, status, consumed_at")
+        .eq("merchant_order_id", paymentOrderId)
+        .eq("user_id", req.profile.id)
+        .eq("service_key", "PEER_CONNECT")
+        .eq("status", "COMPLETED")
+        .is("consumed_at", null)
+        .maybeSingle();
+      if (paymentError || !payment) return res.status(402).json({ message: "Valid payment is required to unlock Peer Connect." });
+      await supabaseAdmin
+        .from("service_payment_orders")
+        .update({ consumed_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+        .eq("id", payment.id);
+    } else {
+      remainingBalance = await deductWallet(
+        req.profile.id,
+        cost,
+        `Peer Connect Chat (${PRICING.SESSION_MINUTES} min)`
+      );
+    }
 
     const paidUntil = new Date(Date.now() + PRICING.SESSION_MINUTES * 60 * 1000).toISOString();
 
@@ -461,6 +577,14 @@ async function unlockPeerChat(req, res) {
       .single();
 
     if (error) throw new Error(error.message);
+    if (isIndividual) {
+      const { error: linkError } = await supabaseAdmin
+        .from("service_payment_orders")
+        .update({ session_id: session.id, updated_at: new Date().toISOString() })
+        .eq("merchant_order_id", req.body.paymentOrderId)
+        .eq("user_id", req.profile.id);
+      if (linkError) throw new Error(linkError.message);
+    }
     res.json({ session, remainingBalance });
   } catch (err) {
     res.status(400).json({ message: err.message });
@@ -718,6 +842,13 @@ async function createBlackboxPaymentOrder(req, res) {
       });
     }
 
+    if (String(req.profile.registration_type || "").toUpperCase() === "SPOC") {
+      const walletCost = Math.ceil(quote.amountPaise / 100);
+      await deductWallet(req.profile.id, walletCost, "BlackBox mentor session");
+      const completed = await completeBlackboxPayment(order, req.profile.id);
+      return res.status(201).json({ session: completed.session, message: "Your BlackBox session is ready." });
+    }
+
     const { default: Razorpay } = await import("razorpay");
     const razorpay = new Razorpay({
       key_id: process.env.RAZORPAY_KEY_ID,
@@ -849,11 +980,32 @@ async function unlockSound(req, res) {
       return res.json({ unlocked: true });
     }
 
-    const remainingBalance = await deductWallet(
-      req.profile.id,
-      sound.price_eternian,
-      `Sound Therapy: ${sound.title}`
-    );
+    const isIndividual = String(req.profile.registration_type || "").toUpperCase() === "INDIVIDUAL";
+    let remainingBalance = null;
+    if (isIndividual) {
+      const paymentOrderId = req.body.paymentOrderId;
+      if (!paymentOrderId) return res.status(402).json({ message: "Payment is required to unlock this track." });
+      const { data: payment, error: paymentError } = await supabaseAdmin
+        .from("service_payment_orders")
+        .select("id, service_key, status, consumed_at")
+        .eq("merchant_order_id", paymentOrderId)
+        .eq("user_id", req.profile.id)
+        .eq("service_key", "SOUND_THERAPY")
+        .eq("status", "COMPLETED")
+        .is("consumed_at", null)
+        .maybeSingle();
+      if (paymentError || !payment) return res.status(402).json({ message: "Valid payment is required to unlock this track." });
+      await supabaseAdmin
+        .from("service_payment_orders")
+        .update({ consumed_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+        .eq("id", payment.id);
+    } else {
+      remainingBalance = await deductWallet(
+        req.profile.id,
+        sound.price_eternian,
+        `Sound Therapy: ${sound.title}`
+      );
+    }
 
     await supabaseAdmin.from("user_unlocked_sounds").upsert({
       profile_id: req.profile.id,
@@ -1004,10 +1156,38 @@ async function getExpertAvailableSlots(req, res) {
   }
 }
 
+async function cancelMySession(req, res) {
+  try {
+    const { sessionId } = req.params;
+    const { data: session, error } = await supabaseAdmin
+      .from("sessions")
+      .select("*")
+      .eq("id", sessionId)
+      .eq("student_id", req.profile.id)
+      .maybeSingle();
+    if (error) throw new Error(error.message);
+    if (!session) return res.status(404).json({ message: "Session not found." });
+
+    const refund = await cancelSessionAndRequestRefund({
+      session,
+      actor: "USER",
+      actorRole: "USER",
+      reason: req.body?.reason || "Cancelled by user",
+    });
+    res.json({
+      sessionId,
+      refundRequest: refund,
+      message: `Session cancelled. ${refund.refund_percent}% refund requested and sent to admin for review.`,
+    });
+  } catch (err) {
+    res.status(400).json({ message: err.message || "Could not cancel session." });
+  }
+}
+
 async function bookExpert(req, res) {
   try {
     const studentId = req.profile.id;
-    const { expertId, slotId } = req.body;
+    const { expertId, slotId, paymentOrderId } = req.body;
 
     if (!slotId) {
       return res.status(400).json({ message: "Please select an available time slot first." });
@@ -1025,12 +1205,32 @@ async function bookExpert(req, res) {
       return res.status(400).json({ message: "This time slot was just booked. Please pick another." });
     }
 
-    const cost = PRICING.EXPERT_VIDEO.price_eternian;
-    await deductWallet(
-      studentId,
-      cost,
-      `Booked Expert Connect slot (${new Date(slot.slot_start).toLocaleString()})`
-    );
+    const isIndividual = String(req.profile.registration_type || "").toUpperCase() === "INDIVIDUAL";
+    const expertPricing = await getServiceRule("EXPERT_VIDEO");
+    const cost = expertPricing.is_free ? 0 : Number(expertPricing.price_eternian);
+    if (isIndividual) {
+      if (!paymentOrderId) return res.status(402).json({ message: "Payment is required to book this session." });
+      const { data: payment, error: paymentError } = await supabaseAdmin
+        .from("service_payment_orders")
+        .select("id, service_key, status, consumed_at")
+        .eq("merchant_order_id", paymentOrderId)
+        .eq("user_id", studentId)
+        .eq("service_key", "EXPERT_CONNECT")
+        .eq("status", "COMPLETED")
+        .is("consumed_at", null)
+        .maybeSingle();
+      if (paymentError || !payment) return res.status(402).json({ message: "Valid payment is required to book this session." });
+      await supabaseAdmin
+        .from("service_payment_orders")
+        .update({ consumed_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+        .eq("id", payment.id);
+    } else {
+      await deductWallet(
+        studentId,
+        cost,
+        `Booked Expert Connect slot (${new Date(slot.slot_start).toLocaleString()})`
+      );
+    }
 
     const { data: session, error: sessErr } = await supabaseAdmin
       .from("sessions")
@@ -1049,6 +1249,15 @@ async function bookExpert(req, res) {
       .single();
 
     if (sessErr) throw new Error(sessErr.message);
+
+    if (isIndividual) {
+      const { error: linkError } = await supabaseAdmin
+        .from("service_payment_orders")
+        .update({ session_id: session.id, updated_at: new Date().toISOString() })
+        .eq("merchant_order_id", paymentOrderId)
+        .eq("user_id", studentId);
+      if (linkError) throw new Error(linkError.message);
+    }
 
     await supabaseAdmin
       .from("mentor_availability_slots")
@@ -1179,6 +1388,8 @@ module.exports = {
   updateProfileDetails,
   createWalletOrder,
   verifyWalletPayment,
+  createServicePaymentOrder,
+  verifyServicePayment,
   getExperts,
   bookExpertSession,
   startPeerChat,
@@ -1194,6 +1405,7 @@ module.exports = {
   createJournalEntry,
   getPeerMessages,
   getExpertAvailableSlots,
+  cancelMySession,
   bookExpert,
   bookBlackboxSlot,
   getBlackboxExperts,
