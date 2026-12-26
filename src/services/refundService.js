@@ -9,6 +9,25 @@ const DEFAULT_REFUND_POLICY = {
   provider_review_sla_hours: 24,
 };
 
+function describeRefundError(err) {
+  if (err instanceof Error && err.message) return err.message;
+  if (typeof err === "string") return err;
+  const fields = [
+    err?.error?.description,
+    err?.error?.reason,
+    err?.error?.code,
+    err?.description,
+    typeof err?.message === "string" ? err.message : null,
+    err?.statusCode ? `HTTP ${err.statusCode}` : null,
+  ].filter(Boolean);
+  if (fields.length) return [...new Set(fields)].join(" · ");
+  try {
+    return JSON.stringify(err);
+  } catch {
+    return "Razorpay refund failed with an unreadable error response.";
+  }
+}
+
 async function getRefundPolicy() {
   const { data, error } = await supabaseAdmin
     .from("refund_policy")
@@ -209,12 +228,13 @@ async function processRefundRequest({ refundId, adminId, approve, adminNote = ""
     if (error) throw new Error(error.message);
     return data;
   } catch (err) {
+    const failureMessage = describeRefundError(err);
     await supabaseAdmin
       .from("refund_requests")
-      .update({ status: "FAILED", admin_note: [adminNote, err.message].filter(Boolean).join(" | "), updated_at: new Date().toISOString() })
+      .update({ status: "FAILED", admin_note: [adminNote, failureMessage].filter(Boolean).join(" | "), updated_at: new Date().toISOString() })
       .eq("id", claimed.id)
       .eq("status", "PROCESSING");
-    throw err;
+    throw new Error(failureMessage);
   }
 }
 
