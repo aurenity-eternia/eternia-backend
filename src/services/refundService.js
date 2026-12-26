@@ -107,9 +107,13 @@ async function processRefundRequest({ refundId, adminId, approve, adminNote = ""
     .maybeSingle();
   if (requestError) throw new Error(requestError.message);
   if (!request) throw new Error("Refund request not found.");
-  if (request.status !== "PENDING") throw new Error("This refund request has already been reviewed.");
+  const canRetryFailed = request.status === "FAILED" && request.payment_method === "RAZORPAY";
+  if (request.status !== "PENDING" && !canRetryFailed) {
+    throw new Error(`This refund request is ${String(request.status || "closed").toLowerCase()} and cannot be reviewed again.`);
+  }
 
   if (!approve) {
+    if (canRetryFailed) throw new Error("A failed refund can only be retried, not rejected.");
     const { data, error } = await supabaseAdmin
       .from("refund_requests")
       .update({ status: "REJECTED", reviewed_by: adminId, reviewed_at: new Date().toISOString(), admin_note: adminNote, updated_at: new Date().toISOString() })
@@ -126,7 +130,7 @@ async function processRefundRequest({ refundId, adminId, approve, adminNote = ""
     .from("refund_requests")
     .update({ status: "PROCESSING", reviewed_by: adminId, reviewed_at: new Date().toISOString(), admin_note: adminNote })
     .eq("id", refundId)
-    .eq("status", "PENDING")
+    .in("status", ["PENDING", "FAILED"])
     .select("*")
     .maybeSingle();
   if (claimError) throw new Error(claimError.message);
@@ -179,8 +183,17 @@ async function processRefundRequest({ refundId, adminId, approve, adminNote = ""
       }
       const { default: Razorpay } = await import("razorpay");
       const razorpay = new Razorpay({ key_id: process.env.RAZORPAY_KEY_ID, key_secret: process.env.RAZORPAY_KEY_SECRET });
-      const refund = await razorpay.payments.refund(paymentId, {
+      const refundReceipt = `er_${String(claimed.id).replace(/-/g, "")}`;
+      const previousRefunds = await razorpay.payments.fetchMultipleRefund(paymentId);
+      const existingRefund = (previousRefunds?.items || []).find(
+        (item) => item.receipt === refundReceipt || item.notes?.refund_request_id === claimed.id
+      );
+      if (existingRefund?.status === "failed") {
+        throw new Error("Razorpay has a failed refund attempt for this request. Check the Razorpay Dashboard before retrying.");
+      }
+      const refund = existingRefund || await razorpay.payments.refund(paymentId, {
         amount: Math.round(Number(claimed.refund_amount) * 100),
+        receipt: refundReceipt,
         notes: { refund_request_id: claimed.id, session_id: claimed.session_id },
       });
       razorpayRefundId = refund.id;

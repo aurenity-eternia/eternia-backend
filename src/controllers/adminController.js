@@ -1068,7 +1068,9 @@ async function reviewRefundRequest(req, res) {
     });
     res.json({ refund, message: action === "APPROVE" ? "Refund processed." : "Refund request rejected." });
   } catch (err) {
-    res.status(400).json({ message: err.message || "Could not review refund request." });
+    const message = err instanceof Error ? err.message : String(err || "Could not review refund request.");
+    console.error("Admin refund review failed:", req.params.id, message);
+    res.status(400).json({ message: message || "Could not review refund request." });
   }
 }
 
